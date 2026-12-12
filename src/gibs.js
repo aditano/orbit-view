@@ -16,6 +16,19 @@ export function worldSize(level) {
   return { width: 640 * scale, height: 320 * scale };
 }
 
+/** Destination rectangle for a GIBS Geographic tile inside the equirect canvas. */
+export function tileDestRect(level, row, col) {
+  const size = worldSize(level);
+  const x = col * TILE;
+  const y = row * TILE;
+  return {
+    x,
+    y,
+    width: Math.max(0, Math.min(TILE, size.width - x)),
+    height: Math.max(0, Math.min(TILE, size.height - y)),
+  };
+}
+
 export function tileUrl(layer, date, matrixSet, level, row, col, ext) {
   return `${GIBS}/${layer}/default/${date}/${matrixSet}/${level}/${row}/${col}.${ext}`;
 }
@@ -123,7 +136,22 @@ export async function loadEquirect(layer, matrixSet, date, level, ext) {
     try {
       const tile = await fetchTile(url);
       if (!actual && tile.actual) actual = tile.actual;
-      context.drawImage(tile.image, col * TILE, row * TILE);
+      // Crop overhanging Geographic tiles so black padding past ±180° / ±90°
+      // never lands inside the equirectangular world (southern/polar rows).
+      const dest = tileDestRect(level, row, col);
+      if (dest.width > 0 && dest.height > 0) {
+        context.drawImage(
+          tile.image,
+          0,
+          0,
+          dest.width,
+          dest.height,
+          dest.x,
+          dest.y,
+          dest.width,
+          dest.height,
+        );
+      }
       tile.image.close?.();
       loaded += 1;
     } catch {
