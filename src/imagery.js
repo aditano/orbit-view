@@ -51,7 +51,8 @@ function snapshot(status) {
 async function loadOne(spec, level) {
   try {
     const mosaic = await loadEquirect(spec.layer, spec.matrix, spec.date, level, spec.ext);
-    if (mosaic.loaded / mosaic.total < 0.45) return null;
+    // Reject sparse mosaics that would show as square missing chunks.
+    if (mosaic.loaded / mosaic.total < 0.6) return null;
     return mosaic;
   } catch {
     return null;
@@ -79,7 +80,7 @@ async function discoverCloudJobs(force) {
   if (!force && cachedJobs && Date.now() - cachedAt < 20 * 60 * 1000) return cachedJobs;
   const jobs = [];
   for (const source of CLOUD_SOURCES) {
-    const dates = await recentDates(source.layer, '250m', 'jpg', { needed: 2, days: 6 });
+    const dates = await recentDates(source.layer, '250m', 'jpg', { needed: 3, days: 10 });
     for (const date of dates) jobs.push({ ...source, date });
   }
   jobs.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
@@ -90,10 +91,18 @@ async function discoverCloudJobs(force) {
 
 let appliedCloudKey = '';
 let appliedCloudLevel = -1;
+let staticCloudCanvas = null;
+
+async function getStaticCloudCanvas() {
+  if (!staticCloudCanvas) {
+    staticCloudCanvas = await loadStaticClouds(`${import.meta.env.BASE_URL}textures/clouds-fallback.jpg`);
+  }
+  return staticCloudCanvas;
+}
 
 async function useStaticClouds(globe, status) {
   if (status.cloudMode === 'live') return;
-  const canvas = await loadStaticClouds(`${import.meta.env.BASE_URL}textures/clouds-fallback.jpg`);
+  const canvas = await getStaticCloudCanvas();
   globe.setTexture('cloud', canvas);
   status.cloudMode = 'static';
   status.dates = [];
@@ -102,10 +111,16 @@ async function useStaticClouds(globe, status) {
   status.note = 'Live cloud imagery didn’t load. Showing a static NASA Blue Marble cloud map.';
 }
 
+function selectCloudJobs(allJobs, level) {
+  if (level < 2) return allJobs;
+  // Prefer recent diversity across satellites so orbital swath holes near the
+  // equator fill in; cap at four high-res mosaics to bound tile traffic.
+  return allJobs.slice(0, 4);
+}
+
 async function loadCloudDeck(globe, level, status, { force = false } = {}) {
   const allJobs = await discoverCloudJobs(force);
-  // High-res mosaics are hundreds of tiles each; the newest two passes cover the globe.
-  const jobs = level >= 2 ? allJobs.slice(0, 2) : allJobs;
+  const jobs = selectCloudJobs(allJobs, level);
   const key = jobs.map((job) => `${job.layer}@${job.date}`).join('|');
   if (!jobs.length) {
     await useStaticClouds(globe, status);
@@ -134,7 +149,13 @@ async function loadCloudDeck(globe, level, status, { force = false } = {}) {
     await useStaticClouds(globe, status);
     return;
   }
-  const clouds = await buildCloudMap(day, frames);
+  let fillCanvas = null;
+  try {
+    fillCanvas = await getStaticCloudCanvas();
+  } catch {
+    // Live deck still draws; polar / swath gaps stay empty without a fill.
+  }
+  const clouds = await buildCloudMap(day, frames, { fillCanvas });
   if (cloudCoverage(clouds) < 0.015) {
     await useStaticClouds(globe, status);
     return;

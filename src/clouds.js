@@ -48,13 +48,76 @@ function blurAxis(src, width, height, radius, horizontal) {
 }
 
 /**
- * A light blur removes single-pixel scan streaks and JPEG noise while keeping
- * the fine cloud texture that high-resolution VIIRS imagery carries.
+ * Soften VIIRS granule / 512px tile seams into a continuous deck. A wide blur
+ * is required — a 1–2px pass leaves the mosaic looking like square chunks.
  */
 export function cleanCloudAlpha(alpha, width, height) {
-  const radius = Math.max(1, Math.round(width / 2560));
+  const radius = Math.max(2, Math.round(width / 240));
   const horizontal = blurAxis(alpha, width, height, radius, true);
   return blurAxis(horizontal, width, height, radius, false);
+}
+
+function composeCloudRows(baseRgba, sourceRgbas, width, alpha, gap, y0, y1) {
+  for (let y = y0; y < y1; y += 1) {
+    const row = y * width;
+    for (let x = 0; x < width; x += 1) {
+      const index = (row + x) * 4;
+      let best = 0;
+      let sawData = false;
+      for (let source = 0; source < sourceRgbas.length; source += 1) {
+        const data = sourceRgbas[source];
+        const red = data[index];
+        const green = data[index + 1];
+        const blue = data[index + 2];
+        if (isNodata(red, green, blue)) continue;
+        sawData = true;
+        best = Math.max(
+          best,
+          cloudScore(red, green, blue, baseRgba[index], baseRgba[index + 1], baseRgba[index + 2]),
+        );
+      }
+      if (!sawData) gap[row + x] = 1;
+      alpha[row + x] = Math.round(best * 255);
+    }
+  }
+}
+
+/**
+ * Build a cloud alpha mask from one or more true-color frames over Blue Marble.
+ * Pixels where every live source is nodata are marked in `gap` so a static map
+ * can cover equator swath holes and polar night without painting clear sky.
+ */
+export function composeCloudAlpha(baseRgba, sourceRgbas, width, height) {
+  const alpha = new Uint8Array(width * height);
+  const gap = new Uint8Array(width * height);
+  composeCloudRows(baseRgba, sourceRgbas, width, alpha, gap, 0, height);
+  return { alpha, gap };
+}
+
+async function composeCloudAlphaAsync(baseRgba, sourceRgbas, width, height) {
+  const alpha = new Uint8Array(width * height);
+  const gap = new Uint8Array(width * height);
+  for (let y = 0; y < height; y += 28) {
+    composeCloudRows(baseRgba, sourceRgbas, width, alpha, gap, y, Math.min(height, y + 28));
+    await yieldFrame();
+  }
+  return { alpha, gap };
+}
+
+export function fillCloudGaps(alpha, gap, fillAlpha) {
+  for (let pixel = 0; pixel < alpha.length; pixel += 1) {
+    if (gap[pixel]) alpha[pixel] = fillAlpha[pixel];
+  }
+  return alpha;
+}
+
+export function staticLuminanceAlpha(rgba, width, height) {
+  const alpha = new Uint8Array(width * height);
+  for (let pixel = 0; pixel < width * height; pixel += 1) {
+    const luminance = rgba[pixel * 4];
+    alpha[pixel] = luminance < 22 ? 0 : Math.min(255, Math.round((luminance - 18) * 1.05));
+  }
+  return alpha;
 }
 
 function yieldFrame() {
@@ -63,34 +126,33 @@ function yieldFrame() {
   });
 }
 
-export async function buildCloudMap(baseCanvas, frames) {
+function scaleCanvas(source, width, height) {
+  if (source.width === width && source.height === height) return source;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  context.imageSmoothingEnabled = true;
+  context.drawImage(source, 0, 0, width, height);
+  return canvas;
+}
+
+export async function buildCloudMap(baseCanvas, frames, { fillCanvas } = {}) {
   const width = baseCanvas.width;
   const height = baseCanvas.height;
   const base = baseCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, width, height).data;
   const sources = frames.map((frame) =>
     frame.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, width, height).data,
   );
-  const alpha = new Uint8Array(width * height);
-
-  for (let y = 0; y < height; y += 1) {
-    const row = y * width;
-    for (let x = 0; x < width; x += 1) {
-      const index = (row + x) * 4;
-      let score = 0;
-      for (let source = 0; source < sources.length; source += 1) {
-        const data = sources[source];
-        const red = data[index];
-        const green = data[index + 1];
-        const blue = data[index + 2];
-        if (isNodata(red, green, blue)) continue;
-        score = cloudScore(red, green, blue, base[index], base[index + 1], base[index + 2]);
-        break;
-      }
-      alpha[row + x] = Math.round(score * 255);
-    }
-    if (y % 28 === 0) await yieldFrame();
+  const { alpha, gap } = await composeCloudAlphaAsync(base, sources, width, height);
+  if (fillCanvas) {
+    // loadStaticClouds stores density in the alpha channel (RGB is white).
+    const sized = scaleCanvas(fillCanvas, width, height);
+    const fillRgba = sized.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, width, height).data;
+    const fill = new Uint8Array(width * height);
+    for (let pixel = 0; pixel < fill.length; pixel += 1) fill[pixel] = fillRgba[pixel * 4 + 3];
+    fillCloudGaps(alpha, gap, fill);
   }
-
   const cleaned = cleanCloudAlpha(alpha, width, height);
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -133,13 +195,13 @@ export async function loadStaticClouds(url) {
   bitmap.close?.();
   const image = context.getImageData(0, 0, canvas.width, canvas.height);
   const output = context.createImageData(canvas.width, canvas.height);
-  for (let index = 0; index < image.data.length; index += 4) {
-    const luminance = image.data[index];
-    const alpha = luminance < 22 ? 0 : Math.min(255, Math.round((luminance - 18) * 1.05));
+  const alpha = staticLuminanceAlpha(image.data, canvas.width, canvas.height);
+  for (let pixel = 0; pixel < alpha.length; pixel += 1) {
+    const index = pixel * 4;
     output.data[index] = 255;
     output.data[index + 1] = 255;
     output.data[index + 2] = 255;
-    output.data[index + 3] = alpha;
+    output.data[index + 3] = alpha[pixel];
   }
   context.putImageData(output, 0, 0);
   return canvas;
